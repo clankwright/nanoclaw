@@ -1,13 +1,12 @@
 /**
  * Container Runner for NanoClaw
- * Spawns agent execution in containers and handles IPC
+ * Spawns agent execution in bubblewrap sandboxes and handles IPC
  */
-import { ChildProcess, exec, spawn } from 'child_process';
+import { ChildProcess, spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 
 import {
-  CONTAINER_IMAGE,
   CONTAINER_MAX_OUTPUT_SIZE,
   CONTAINER_TIMEOUT,
   CREDENTIAL_PROXY_PORT,
@@ -21,9 +20,6 @@ import { logger } from './logger.js';
 import {
   CONTAINER_HOST_GATEWAY,
   CONTAINER_RUNTIME_BIN,
-  hostGatewayArgs,
-  readonlyMountArgs,
-  stopContainer,
 } from './container-runtime.js';
 import { detectAuthMode } from './credential-proxy.js';
 import { validateAdditionalMounts } from './mount-security.js';
@@ -212,56 +208,122 @@ function buildVolumeMounts(
   return mounts;
 }
 
-function buildContainerArgs(
+/**
+ * Build bubblewrap CLI arguments for sandboxed agent execution.
+ * Provides filesystem and PID isolation via Linux namespaces
+ * while sharing the host network (needed for credential proxy + API access).
+ */
+function buildBwrapArgs(
   mounts: VolumeMount[],
   containerName: string,
+  agentRunnerDist: string,
 ): string[] {
-  const args: string[] = ['run', '-i', '--rm', '--name', containerName];
+  const args: string[] = [];
 
-  // Pass host timezone so container's local time matches the user's
-  args.push('-e', `TZ=${TIMEZONE}`);
-
-  // Route API traffic through the credential proxy (containers never see real secrets)
-  args.push(
-    '-e',
-    `ANTHROPIC_BASE_URL=http://${CONTAINER_HOST_GATEWAY}:${CREDENTIAL_PROXY_PORT}`,
-  );
-
-  // Mirror the host's auth method with a placeholder value.
-  // API key mode: SDK sends x-api-key, proxy replaces with real key.
-  // OAuth mode:   SDK exchanges placeholder token for temp API key,
-  //               proxy injects real OAuth token on that exchange request.
-  const authMode = detectAuthMode();
-  if (authMode === 'api-key') {
-    args.push('-e', 'ANTHROPIC_API_KEY=placeholder');
-  } else {
-    args.push('-e', 'CLAUDE_CODE_OAUTH_TOKEN=placeholder');
-  }
-
-  // Runtime-specific args for host gateway resolution
-  args.push(...hostGatewayArgs());
-
-  // Run as host user so bind-mounted files are accessible.
-  // Skip when running as root (uid 0), as the container's node user (uid 1000),
-  // or when getuid is unavailable (native Windows without WSL).
-  const hostUid = process.getuid?.();
-  const hostGid = process.getgid?.();
-  if (hostUid != null && hostUid !== 0 && hostUid !== 1000) {
-    args.push('--user', `${hostUid}:${hostGid}`);
-    args.push('-e', 'HOME=/home/node');
-  }
-
-  for (const mount of mounts) {
-    if (mount.readonly) {
-      args.push(...readonlyMountArgs(mount.hostPath, mount.containerPath));
-    } else {
-      args.push('-v', `${mount.hostPath}:${mount.containerPath}`);
+  // System binaries and libraries (read-only)
+  for (const dir of ['/usr', '/bin', '/sbin', '/lib', '/lib64']) {
+    if (fs.existsSync(dir)) {
+      args.push('--ro-bind', dir, dir);
     }
   }
 
-  args.push(CONTAINER_IMAGE);
+  // DNS, SSL certificates, fonts (for Chromium)
+  for (const file of ['/etc/resolv.conf', '/etc/ssl', '/etc/fonts', '/etc/chromium']) {
+    if (fs.existsSync(file)) {
+      args.push('--ro-bind', file, file);
+    }
+  }
+
+  // Node.js global modules (claude-code CLI, agent-browser)
+  const globalNodeModules = getGlobalNodeModulesPath();
+  if (globalNodeModules && fs.existsSync(globalNodeModules)) {
+    args.push('--ro-bind', globalNodeModules, globalNodeModules);
+  }
+
+  // Kernel filesystems
+  args.push('--dev', '/dev');
+  args.push('--proc', '/proc');
+  args.push('--tmpfs', '/tmp');
+  args.push('--tmpfs', '/run');
+
+  // Create /home/node inside the sandbox
+  args.push('--tmpfs', '/home/node');
+
+  // Workspace directories that may not be covered by mounts
+  args.push('--tmpfs', '/workspace');
+
+  // Isolation flags
+  args.push('--unshare-pid');    // Isolated PID namespace
+  args.push('--unshare-ipc');    // Isolated IPC namespace
+  args.push('--unshare-uts');    // Isolated hostname
+  args.push('--new-session');    // Prevent terminal escape via TIOCSTI
+  args.push('--die-with-parent'); // Kill sandbox when orchestrator dies
+  args.push('--hostname', 'nanoclaw');
+
+  // DO NOT unshare network: agents need localhost access to credential proxy
+  // and external network access for WebFetch/WebSearch tools
+
+  // Per-group mounts from buildVolumeMounts()
+  for (const mount of mounts) {
+    args.push(mount.readonly ? '--ro-bind' : '--bind', mount.hostPath, mount.containerPath);
+  }
+
+  // Pre-compiled agent-runner (read-only)
+  args.push('--ro-bind', agentRunnerDist, '/app/dist');
+  // Agent-runner node_modules
+  const agentRunnerNodeModules = path.join(path.dirname(agentRunnerDist), 'node_modules');
+  if (fs.existsSync(agentRunnerNodeModules)) {
+    args.push('--ro-bind', agentRunnerNodeModules, '/app/node_modules');
+  }
+
+  // Environment variables
+  args.push('--setenv', 'TZ', TIMEZONE);
+  args.push('--setenv', 'ANTHROPIC_BASE_URL', `http://${CONTAINER_HOST_GATEWAY}:${CREDENTIAL_PROXY_PORT}`);
+  args.push('--setenv', 'HOME', '/home/node');
+  args.push('--setenv', 'NODE_PATH', '/app/node_modules');
+
+  // Chromium paths for agent-browser
+  const chromiumPath = findChromium();
+  if (chromiumPath) {
+    args.push('--setenv', 'AGENT_BROWSER_EXECUTABLE_PATH', chromiumPath);
+    args.push('--setenv', 'PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH', chromiumPath);
+  }
+
+  // Auth mode placeholder (real credentials injected by proxy)
+  const authMode = detectAuthMode();
+  if (authMode === 'api-key') {
+    args.push('--setenv', 'ANTHROPIC_API_KEY', 'placeholder');
+  } else {
+    args.push('--setenv', 'CLAUDE_CODE_OAUTH_TOKEN', 'placeholder');
+  }
+
+  // Process identifier for orphan cleanup
+  args.push('--setenv', 'NANOCLAW_SANDBOX_NAME', containerName);
+
+  // Separator and executable
+  args.push('--', 'node', '/app/dist/index.js');
 
   return args;
+}
+
+/** Find the global node_modules path for claude-code CLI access. */
+function getGlobalNodeModulesPath(): string | null {
+  try {
+    const output = require('child_process')
+      .execSync('npm root -g', { encoding: 'utf-8', timeout: 5000 })
+      .trim();
+    return output || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Find Chromium binary path. */
+function findChromium(): string | null {
+  for (const candidate of ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome']) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return null;
 }
 
 export async function runContainerAgent(
@@ -277,8 +339,19 @@ export async function runContainerAgent(
 
   const mounts = buildVolumeMounts(group, input.isMain);
   const safeName = group.folder.replace(/[^a-zA-Z0-9-]/g, '-');
-  const containerName = `nanoclaw-${safeName}-${Date.now()}`;
-  const containerArgs = buildContainerArgs(mounts, containerName);
+  const containerName = `nanoclaw-sandbox-${safeName}-${Date.now()}`;
+
+  // Locate pre-compiled agent-runner dist directory
+  const agentRunnerDist = path.join(process.cwd(), 'container', 'agent-runner', 'dist');
+  if (!fs.existsSync(agentRunnerDist)) {
+    return {
+      status: 'error',
+      result: null,
+      error: 'Agent runner not built. Run: cd container/agent-runner && npx tsc',
+    };
+  }
+
+  const containerArgs = buildBwrapArgs(mounts, containerName, agentRunnerDist);
 
   logger.debug(
     {
@@ -411,17 +484,22 @@ export async function runContainerAgent(
       timedOut = true;
       logger.error(
         { group: group.name, containerName },
-        'Container timeout, stopping gracefully',
+        'Sandbox timeout, stopping gracefully',
       );
-      exec(stopContainer(containerName), { timeout: 15000 }, (err) => {
-        if (err) {
-          logger.warn(
-            { group: group.name, containerName, err },
-            'Graceful stop failed, force killing',
-          );
+      // bwrap processes respond to SIGTERM directly (no docker stop needed)
+      try {
+        container.kill('SIGTERM');
+      } catch {
+        /* already stopped */
+      }
+      // Force kill after 10s if SIGTERM didn't work
+      setTimeout(() => {
+        try {
           container.kill('SIGKILL');
+        } catch {
+          /* already stopped */
         }
-      });
+      }, 10000);
     };
 
     let timeout = setTimeout(killOnTimeout, timeoutMs);

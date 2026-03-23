@@ -8,7 +8,6 @@ const OUTPUT_END_MARKER = '---NANOCLAW_OUTPUT_END---';
 
 // Mock config
 vi.mock('./config.js', () => ({
-  CONTAINER_IMAGE: 'nanoclaw-agent:latest',
   CONTAINER_MAX_OUTPUT_SIZE: 10485760,
   CONTAINER_TIMEOUT: 1800000, // 30min
   CREDENTIAL_PROXY_PORT: 3001,
@@ -31,17 +30,34 @@ vi.mock('./logger.js', () => ({
 // Mock fs
 vi.mock('fs', async () => {
   const actual = await vi.importActual<typeof import('fs')>('fs');
+  // existsSync must return true for agent-runner dist and system paths
+  // so bwrap arg building doesn't bail out early
+  const mockExistsSync = vi.fn((p: string) => {
+    if (typeof p === 'string' && (
+      p.includes('agent-runner/dist') ||
+      p.includes('agent-runner/node_modules') ||
+      p === '/usr' || p === '/bin' || p === '/sbin' ||
+      p === '/lib' || p === '/lib64' ||
+      p === '/etc/resolv.conf' || p === '/etc/ssl' ||
+      p === '/etc/fonts' || p === '/etc/chromium' ||
+      p === '/usr/bin/chromium'
+    )) {
+      return true;
+    }
+    return false;
+  });
   return {
     ...actual,
     default: {
       ...actual,
-      existsSync: vi.fn(() => false),
+      existsSync: mockExistsSync,
       mkdirSync: vi.fn(),
       writeFileSync: vi.fn(),
       readFileSync: vi.fn(() => ''),
       readdirSync: vi.fn(() => []),
       statSync: vi.fn(() => ({ isDirectory: () => false })),
       copyFileSync: vi.fn(),
+      cpSync: vi.fn(),
     },
   };
 });
@@ -49,6 +65,17 @@ vi.mock('fs', async () => {
 // Mock mount-security
 vi.mock('./mount-security.js', () => ({
   validateAdditionalMounts: vi.fn(() => []),
+}));
+
+// Mock container-runtime
+vi.mock('./container-runtime.js', () => ({
+  CONTAINER_HOST_GATEWAY: '127.0.0.1',
+  CONTAINER_RUNTIME_BIN: 'bwrap',
+}));
+
+// Mock credential-proxy
+vi.mock('./credential-proxy.js', () => ({
+  detectAuthMode: vi.fn(() => 'api-key'),
 }));
 
 // Create a controllable fake ChildProcess
@@ -77,12 +104,6 @@ vi.mock('child_process', async () => {
   return {
     ...actual,
     spawn: vi.fn(() => fakeProc),
-    exec: vi.fn(
-      (_cmd: string, _opts: unknown, cb?: (err: Error | null) => void) => {
-        if (cb) cb(null);
-        return new EventEmitter();
-      },
-    ),
   };
 });
 

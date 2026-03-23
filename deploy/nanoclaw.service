@@ -1,0 +1,17 @@
+[Unit]
+Description=NanoClaw Personal Assistant
+After=network.target
+
+[Service]
+User=rob
+WorkingDirectory=/home/rob/Dev/nanoclaw
+ExecStart=/usr/bin/node /home/rob/Dev/nanoclaw/dist/index.js
+Restart=always
+RestartSec=5
+KillMode=process
+Environment=HOME=/home/rob
+MemoryMax=1G
+CPUQuota=80%
+
+[Install]
+WantedBy=multi-user.target

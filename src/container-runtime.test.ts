@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterAll } from 'vitest';
 
 // Mock logger
 vi.mock('./logger.js', () => ({
@@ -16,6 +16,10 @@ vi.mock('child_process', () => ({
   execSync: (...args: unknown[]) => mockExecSync(...args),
 }));
 
+// Mock process.kill for orphan cleanup tests
+const originalKill = process.kill;
+const mockProcessKill = vi.fn();
+
 import {
   CONTAINER_RUNTIME_BIN,
   readonlyMountArgs,
@@ -27,83 +31,89 @@ import { logger } from './logger.js';
 
 beforeEach(() => {
   vi.clearAllMocks();
+  process.kill = mockProcessKill as unknown as typeof process.kill;
+});
+
+// Restore process.kill after all tests
+afterAll(() => {
+  process.kill = originalKill;
 });
 
 // --- Pure functions ---
 
 describe('readonlyMountArgs', () => {
-  it('returns -v flag with :ro suffix', () => {
+  it('returns --ro-bind flag pair', () => {
     const args = readonlyMountArgs('/host/path', '/container/path');
-    expect(args).toEqual(['-v', '/host/path:/container/path:ro']);
+    expect(args).toEqual(['--ro-bind', '/host/path', '/container/path']);
   });
 });
 
 describe('stopContainer', () => {
-  it('returns stop command using CONTAINER_RUNTIME_BIN', () => {
-    expect(stopContainer('nanoclaw-test-123')).toBe(
-      `${CONTAINER_RUNTIME_BIN} stop -t 1 nanoclaw-test-123`,
-    );
+  it('returns pkill command targeting sandbox name', () => {
+    const cmd = stopContainer('test-123');
+    expect(cmd).toContain('nanoclaw-sandbox-test-123');
+    expect(cmd).toContain('pkill');
   });
 });
 
 // --- ensureContainerRuntimeRunning ---
 
 describe('ensureContainerRuntimeRunning', () => {
-  it('does nothing when runtime is already running', () => {
-    mockExecSync.mockReturnValueOnce('');
+  it('succeeds when bwrap is available and functional', () => {
+    // First call: which bwrap
+    mockExecSync.mockReturnValueOnce('/usr/bin/bwrap');
+    // Second call: bwrap sandbox test
+    mockExecSync.mockReturnValueOnce('ok');
 
     ensureContainerRuntimeRunning();
 
-    expect(mockExecSync).toHaveBeenCalledTimes(1);
-    expect(mockExecSync).toHaveBeenCalledWith(`${CONTAINER_RUNTIME_BIN} info`, {
-      stdio: 'pipe',
-      timeout: 10000,
-    });
+    expect(mockExecSync).toHaveBeenCalledTimes(2);
     expect(logger.debug).toHaveBeenCalledWith(
-      'Container runtime already running',
+      'Bubblewrap runtime available',
     );
   });
 
-  it('throws when docker info fails', () => {
+  it('throws when bwrap is not installed', () => {
     mockExecSync.mockImplementationOnce(() => {
-      throw new Error('Cannot connect to the Docker daemon');
+      throw new Error('not found');
     });
 
     expect(() => ensureContainerRuntimeRunning()).toThrow(
-      'Container runtime is required but failed to start',
+      'Bubblewrap is required but not found',
     );
     expect(logger.error).toHaveBeenCalled();
+  });
+
+  it('throws when bwrap sandbox test fails', () => {
+    // which bwrap succeeds
+    mockExecSync.mockReturnValueOnce('/usr/bin/bwrap');
+    // sandbox test fails
+    mockExecSync.mockImplementationOnce(() => {
+      throw new Error('namespace error');
+    });
+
+    expect(() => ensureContainerRuntimeRunning()).toThrow(
+      'Bubblewrap sandbox test failed',
+    );
   });
 });
 
 // --- cleanupOrphans ---
 
 describe('cleanupOrphans', () => {
-  it('stops orphaned nanoclaw containers', () => {
-    // docker ps returns container names, one per line
+  it('kills orphaned bwrap processes by PID', () => {
     mockExecSync.mockReturnValueOnce(
-      'nanoclaw-group1-111\nnanoclaw-group2-222\n',
+      '12345 bwrap nanoclaw-sandbox-group1\n67890 bwrap nanoclaw-sandbox-group2\n',
     );
-    // stop calls succeed
-    mockExecSync.mockReturnValue('');
+    mockProcessKill.mockReturnValue(true);
 
     cleanupOrphans();
 
-    // ps + 2 stop calls
-    expect(mockExecSync).toHaveBeenCalledTimes(3);
-    expect(mockExecSync).toHaveBeenNthCalledWith(
-      2,
-      `${CONTAINER_RUNTIME_BIN} stop -t 1 nanoclaw-group1-111`,
-      { stdio: 'pipe' },
-    );
-    expect(mockExecSync).toHaveBeenNthCalledWith(
-      3,
-      `${CONTAINER_RUNTIME_BIN} stop -t 1 nanoclaw-group2-222`,
-      { stdio: 'pipe' },
-    );
+    expect(mockProcessKill).toHaveBeenCalledWith(12345, 'SIGTERM');
+    expect(mockProcessKill).toHaveBeenCalledWith(67890, 'SIGTERM');
     expect(logger.info).toHaveBeenCalledWith(
-      { count: 2, names: ['nanoclaw-group1-111', 'nanoclaw-group2-222'] },
-      'Stopped orphaned containers',
+      { count: 2 },
+      'Stopped orphaned bwrap processes',
     );
   });
 
@@ -112,38 +122,40 @@ describe('cleanupOrphans', () => {
 
     cleanupOrphans();
 
-    expect(mockExecSync).toHaveBeenCalledTimes(1);
+    expect(mockProcessKill).not.toHaveBeenCalled();
     expect(logger.info).not.toHaveBeenCalled();
   });
 
-  it('warns and continues when ps fails', () => {
+  it('warns and continues when pgrep fails', () => {
     mockExecSync.mockImplementationOnce(() => {
-      throw new Error('docker not available');
+      throw new Error('pgrep not available');
     });
 
     cleanupOrphans(); // should not throw
 
     expect(logger.warn).toHaveBeenCalledWith(
       expect.objectContaining({ err: expect.any(Error) }),
-      'Failed to clean up orphaned containers',
+      'Failed to clean up orphaned bwrap processes',
     );
   });
 
-  it('continues stopping remaining containers when one stop fails', () => {
-    mockExecSync.mockReturnValueOnce('nanoclaw-a-1\nnanoclaw-b-2\n');
-    // First stop fails
-    mockExecSync.mockImplementationOnce(() => {
-      throw new Error('already stopped');
+  it('continues killing remaining processes when one kill fails', () => {
+    mockExecSync.mockReturnValueOnce(
+      '11111 bwrap nanoclaw-sandbox-a\n22222 bwrap nanoclaw-sandbox-b\n',
+    );
+    // First kill throws (already stopped)
+    mockProcessKill.mockImplementationOnce(() => {
+      throw new Error('ESRCH');
     });
-    // Second stop succeeds
-    mockExecSync.mockReturnValueOnce('');
+    // Second kill succeeds
+    mockProcessKill.mockReturnValueOnce(true);
 
     cleanupOrphans(); // should not throw
 
-    expect(mockExecSync).toHaveBeenCalledTimes(3);
+    expect(mockProcessKill).toHaveBeenCalledTimes(2);
     expect(logger.info).toHaveBeenCalledWith(
-      { count: 2, names: ['nanoclaw-a-1', 'nanoclaw-b-2'] },
-      'Stopped orphaned containers',
+      { count: 2 },
+      'Stopped orphaned bwrap processes',
     );
   });
 });
