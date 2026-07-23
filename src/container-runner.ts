@@ -228,7 +228,12 @@ function buildBwrapArgs(
   }
 
   // DNS, SSL certificates, fonts (for Chromium)
-  for (const file of ['/etc/resolv.conf', '/etc/ssl', '/etc/fonts', '/etc/chromium']) {
+  for (const file of [
+    '/etc/resolv.conf',
+    '/etc/ssl',
+    '/etc/fonts',
+    '/etc/chromium',
+  ]) {
     if (fs.existsSync(file)) {
       args.push('--ro-bind', file, file);
     }
@@ -253,10 +258,10 @@ function buildBwrapArgs(
   args.push('--tmpfs', '/workspace');
 
   // Isolation flags
-  args.push('--unshare-pid');    // Isolated PID namespace
-  args.push('--unshare-ipc');    // Isolated IPC namespace
-  args.push('--unshare-uts');    // Isolated hostname
-  args.push('--new-session');    // Prevent terminal escape via TIOCSTI
+  args.push('--unshare-pid'); // Isolated PID namespace
+  args.push('--unshare-ipc'); // Isolated IPC namespace
+  args.push('--unshare-uts'); // Isolated hostname
+  args.push('--new-session'); // Prevent terminal escape via TIOCSTI
   args.push('--die-with-parent'); // Kill sandbox when orchestrator dies
   args.push('--hostname', 'nanoclaw');
 
@@ -265,20 +270,31 @@ function buildBwrapArgs(
 
   // Per-group mounts from buildVolumeMounts()
   for (const mount of mounts) {
-    args.push(mount.readonly ? '--ro-bind' : '--bind', mount.hostPath, mount.containerPath);
+    args.push(
+      mount.readonly ? '--ro-bind' : '--bind',
+      mount.hostPath,
+      mount.containerPath,
+    );
   }
 
   // Pre-compiled agent-runner (read-only)
   args.push('--ro-bind', agentRunnerDist, '/app/dist');
   // Agent-runner node_modules
-  const agentRunnerNodeModules = path.join(path.dirname(agentRunnerDist), 'node_modules');
+  const agentRunnerNodeModules = path.join(
+    path.dirname(agentRunnerDist),
+    'node_modules',
+  );
   if (fs.existsSync(agentRunnerNodeModules)) {
     args.push('--ro-bind', agentRunnerNodeModules, '/app/node_modules');
   }
 
   // Environment variables
   args.push('--setenv', 'TZ', TIMEZONE);
-  args.push('--setenv', 'ANTHROPIC_BASE_URL', `http://${CONTAINER_HOST_GATEWAY}:${CREDENTIAL_PROXY_PORT}`);
+  args.push(
+    '--setenv',
+    'ANTHROPIC_BASE_URL',
+    `http://${CONTAINER_HOST_GATEWAY}:${CREDENTIAL_PROXY_PORT}`,
+  );
   args.push('--setenv', 'HOME', '/home/node');
   args.push('--setenv', 'NODE_PATH', '/app/node_modules');
 
@@ -320,7 +336,11 @@ function getGlobalNodeModulesPath(): string | null {
 
 /** Find Chromium binary path. */
 function findChromium(): string | null {
-  for (const candidate of ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome']) {
+  for (const candidate of [
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/google-chrome',
+  ]) {
     if (fs.existsSync(candidate)) return candidate;
   }
   return null;
@@ -342,12 +362,18 @@ export async function runContainerAgent(
   const containerName = `nanoclaw-sandbox-${safeName}-${Date.now()}`;
 
   // Locate pre-compiled agent-runner dist directory
-  const agentRunnerDist = path.join(process.cwd(), 'container', 'agent-runner', 'dist');
+  const agentRunnerDist = path.join(
+    process.cwd(),
+    'container',
+    'agent-runner',
+    'dist',
+  );
   if (!fs.existsSync(agentRunnerDist)) {
     return {
       status: 'error',
       result: null,
-      error: 'Agent runner not built. Run: cd container/agent-runner && npx tsc',
+      error:
+        'Agent runner not built. Run: cd container/agent-runner && npx tsc',
     };
   }
 

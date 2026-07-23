@@ -11,8 +11,7 @@ import fs from 'fs';
 import { logger } from './logger.js';
 
 /** The sandbox binary. Override via BWRAP_BIN env var. */
-export const CONTAINER_RUNTIME_BIN =
-  process.env.BWRAP_BIN || 'bwrap';
+export const CONTAINER_RUNTIME_BIN = process.env.BWRAP_BIN || 'bwrap';
 
 /**
  * Hostname containers use to reach the host machine.
@@ -24,8 +23,7 @@ export const CONTAINER_HOST_GATEWAY = '127.0.0.1';
  * Address the credential proxy binds to.
  * bwrap shares the host network stack, so 127.0.0.1 is always reachable.
  */
-export const PROXY_BIND_HOST =
-  process.env.CREDENTIAL_PROXY_HOST || '127.0.0.1';
+export const PROXY_BIND_HOST = process.env.CREDENTIAL_PROXY_HOST || '127.0.0.1';
 
 /** CLI args for host gateway resolution (no-op for bwrap; host network is shared). */
 export function hostGatewayArgs(): string[] {
@@ -98,12 +96,8 @@ export function ensureContainerRuntimeRunning(): void {
     );
   } catch (err) {
     logger.error({ err }, 'Bubblewrap sandbox test failed');
-    console.error(
-      '\nBubblewrap is installed but sandboxing failed.',
-    );
-    console.error(
-      'Check that unprivileged user namespaces are enabled:',
-    );
+    console.error('\nBubblewrap is installed but sandboxing failed.');
+    console.error('Check that unprivileged user namespaces are enabled:');
     console.error(
       '  cat /proc/sys/kernel/unprivileged_userns_clone  # should be 1\n',
     );
@@ -130,10 +124,7 @@ export function cleanupOrphans(): void {
       }
     }
     if (lines.length > 0) {
-      logger.info(
-        { count: lines.length },
-        'Stopped orphaned bwrap processes',
-      );
+      logger.info({ count: lines.length }, 'Stopped orphaned bwrap processes');
     }
   } catch (err) {
     logger.warn({ err }, 'Failed to clean up orphaned bwrap processes');

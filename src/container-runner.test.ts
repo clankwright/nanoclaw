@@ -33,15 +33,21 @@ vi.mock('fs', async () => {
   // existsSync must return true for agent-runner dist and system paths
   // so bwrap arg building doesn't bail out early
   const mockExistsSync = vi.fn((p: string) => {
-    if (typeof p === 'string' && (
-      p.includes('agent-runner/dist') ||
-      p.includes('agent-runner/node_modules') ||
-      p === '/usr' || p === '/bin' || p === '/sbin' ||
-      p === '/lib' || p === '/lib64' ||
-      p === '/etc/resolv.conf' || p === '/etc/ssl' ||
-      p === '/etc/fonts' || p === '/etc/chromium' ||
-      p === '/usr/bin/chromium'
-    )) {
+    if (
+      typeof p === 'string' &&
+      (p.includes('agent-runner/dist') ||
+        p.includes('agent-runner/node_modules') ||
+        p === '/usr' ||
+        p === '/bin' ||
+        p === '/sbin' ||
+        p === '/lib' ||
+        p === '/lib64' ||
+        p === '/etc/resolv.conf' ||
+        p === '/etc/ssl' ||
+        p === '/etc/fonts' ||
+        p === '/etc/chromium' ||
+        p === '/usr/bin/chromium')
+    ) {
       return true;
     }
     return false;

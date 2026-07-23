@@ -68,9 +68,7 @@ describe('ensureContainerRuntimeRunning', () => {
     ensureContainerRuntimeRunning();
 
     expect(mockExecSync).toHaveBeenCalledTimes(2);
-    expect(logger.debug).toHaveBeenCalledWith(
-      'Bubblewrap runtime available',
-    );
+    expect(logger.debug).toHaveBeenCalledWith('Bubblewrap runtime available');
   });
 
   it('throws when bwrap is not installed', () => {

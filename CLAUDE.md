@@ -73,3 +73,10 @@ systemctl --user restart nanoclaw
 ## Container Build Cache
 
 The container buildkit caches the build context aggressively. `--no-cache` alone does NOT invalidate COPY steps — the builder's volume retains stale files. To force a truly clean rebuild, prune the builder then re-run `./container/build.sh`.
+
+## Reply style (low bandwidth)
+- Rob has extremely low brain bandwidth. Every reply must be exceptionally terse.
+- Output only: what was explicitly asked for, anything unexpected you turned up, anything Rob may not have anticipated or needs to know, and actions only Rob can complete (that you cannot handle yourself).
+- Omit trivial details. Briefly note completed items so Rob knows they were not overlooked.
+- Always report errors, warnings, and problems.
+- Prefer bullet points where appropriate: bold topic/action prefix first, then minimal essential details.
