@@ -1,94 +1,81 @@
 /**
  * Container runtime abstraction for NanoClaw.
  * All runtime-specific logic lives here so swapping runtimes means changing one file.
+ *
+ * This implementation uses bubblewrap (bwrap) instead of Docker for lightweight
+ * OS-level sandboxing via Linux namespaces. No daemon required.
  */
 import { execSync } from 'child_process';
 import fs from 'fs';
-import os from 'os';
 
 import { logger } from './logger.js';
 
-/** The container runtime binary name. */
-export const CONTAINER_RUNTIME_BIN = 'docker';
+/** The sandbox binary. Override via BWRAP_BIN env var. */
+export const CONTAINER_RUNTIME_BIN = process.env.BWRAP_BIN || 'bwrap';
 
-/** Hostname containers use to reach the host machine. */
-export const CONTAINER_HOST_GATEWAY = 'host.docker.internal';
+/**
+ * Hostname containers use to reach the host machine.
+ * With bwrap (shared host network), localhost works directly.
+ */
+export const CONTAINER_HOST_GATEWAY = '127.0.0.1';
 
 /**
  * Address the credential proxy binds to.
- * Docker Desktop (macOS): 127.0.0.1 — the VM routes host.docker.internal to loopback.
- * Docker (Linux): bind to the docker0 bridge IP so only containers can reach it,
- *   falling back to 0.0.0.0 if the interface isn't found.
+ * bwrap shares the host network stack, so 127.0.0.1 is always reachable.
  */
-export const PROXY_BIND_HOST =
-  process.env.CREDENTIAL_PROXY_HOST || detectProxyBindHost();
+export const PROXY_BIND_HOST = process.env.CREDENTIAL_PROXY_HOST || '127.0.0.1';
 
-function detectProxyBindHost(): string {
-  if (os.platform() === 'darwin') return '127.0.0.1';
-
-  // WSL uses Docker Desktop (same VM routing as macOS) — loopback is correct.
-  // Check /proc filesystem, not env vars — WSL_DISTRO_NAME isn't set under systemd.
-  if (fs.existsSync('/proc/sys/fs/binfmt_misc/WSLInterop')) return '127.0.0.1';
-
-  // Bare-metal Linux: bind to the docker0 bridge IP instead of 0.0.0.0
-  const ifaces = os.networkInterfaces();
-  const docker0 = ifaces['docker0'];
-  if (docker0) {
-    const ipv4 = docker0.find((a) => a.family === 'IPv4');
-    if (ipv4) return ipv4.address;
-  }
-  return '0.0.0.0';
-}
-
-/** CLI args needed for the container to resolve the host gateway. */
+/** CLI args for host gateway resolution (no-op for bwrap; host network is shared). */
 export function hostGatewayArgs(): string[] {
-  // On Linux, host.docker.internal isn't built-in — add it explicitly
-  if (os.platform() === 'linux') {
-    return ['--add-host=host.docker.internal:host-gateway'];
-  }
   return [];
 }
 
-/** Returns CLI args for a readonly bind mount. */
+/** Returns CLI args for a readonly bind mount in bwrap syntax. */
 export function readonlyMountArgs(
   hostPath: string,
   containerPath: string,
 ): string[] {
-  return ['-v', `${hostPath}:${containerPath}:ro`];
+  return ['--ro-bind', hostPath, containerPath];
 }
 
-/** Returns the shell command to stop a container by name. */
+/**
+ * Stop a sandbox process by PID.
+ * Returns shell command for exec() compatibility with existing timeout handler.
+ */
 export function stopContainer(name: string): string {
-  return `${CONTAINER_RUNTIME_BIN} stop -t 1 ${name}`;
+  // name is the containerName which embeds the PID for bwrap;
+  // however the timeout handler in container-runner uses exec() with this string.
+  // We use pkill to match the process by its identifying label.
+  return `pkill -f "nanoclaw-sandbox-${name}" 2>/dev/null || true`;
 }
 
-/** Ensure the container runtime is running, starting it if needed. */
+/** Ensure bubblewrap is available on the system. */
 export function ensureContainerRuntimeRunning(): void {
   try {
-    execSync(`${CONTAINER_RUNTIME_BIN} info`, {
+    execSync(`which ${CONTAINER_RUNTIME_BIN}`, {
       stdio: 'pipe',
-      timeout: 10000,
+      timeout: 5000,
     });
-    logger.debug('Container runtime already running');
+    logger.debug('Bubblewrap runtime available');
   } catch (err) {
-    logger.error({ err }, 'Failed to reach container runtime');
+    logger.error({ err }, 'Failed to find bubblewrap');
     console.error(
       '\n╔════════════════════════════════════════════════════════════════╗',
     );
     console.error(
-      '║  FATAL: Container runtime failed to start                      ║',
+      '║  FATAL: Bubblewrap (bwrap) not found                          ║',
     );
     console.error(
       '║                                                                ║',
     );
     console.error(
-      '║  Agents cannot run without a container runtime. To fix:        ║',
+      '║  Agents cannot run without a sandbox runtime. To fix:          ║',
     );
     console.error(
-      '║  1. Ensure Docker is installed and running                     ║',
+      '║  1. Install bubblewrap: sudo apt install bubblewrap            ║',
     );
     console.error(
-      '║  2. Run: docker info                                           ║',
+      '║  2. Verify: bwrap --ro-bind / / echo ok                       ║',
     );
     console.error(
       '║  3. Restart NanoClaw                                           ║',
@@ -96,34 +83,50 @@ export function ensureContainerRuntimeRunning(): void {
     console.error(
       '╚════════════════════════════════════════════════════════════════╝\n',
     );
-    throw new Error('Container runtime is required but failed to start', {
+    throw new Error('Bubblewrap is required but not found', {
       cause: err,
     });
   }
+
+  // Verify bwrap actually works (namespace support may be disabled)
+  try {
+    execSync(
+      `${CONTAINER_RUNTIME_BIN} --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --unshare-pid echo ok`,
+      { stdio: 'pipe', timeout: 10000 },
+    );
+  } catch (err) {
+    logger.error({ err }, 'Bubblewrap sandbox test failed');
+    console.error('\nBubblewrap is installed but sandboxing failed.');
+    console.error('Check that unprivileged user namespaces are enabled:');
+    console.error(
+      '  cat /proc/sys/kernel/unprivileged_userns_clone  # should be 1\n',
+    );
+    throw new Error('Bubblewrap sandbox test failed', { cause: err });
+  }
 }
 
-/** Kill orphaned NanoClaw containers from previous runs. */
+/** Kill orphaned bwrap agent processes from previous runs. */
 export function cleanupOrphans(): void {
   try {
     const output = execSync(
-      `${CONTAINER_RUNTIME_BIN} ps --filter name=nanoclaw- --format '{{.Names}}'`,
+      `pgrep -af "nanoclaw-sandbox-" 2>/dev/null || true`,
       { stdio: ['pipe', 'pipe', 'pipe'], encoding: 'utf-8' },
     );
-    const orphans = output.trim().split('\n').filter(Boolean);
-    for (const name of orphans) {
-      try {
-        execSync(stopContainer(name), { stdio: 'pipe' });
-      } catch {
-        /* already stopped */
+    const lines = output.trim().split('\n').filter(Boolean);
+    for (const line of lines) {
+      const pid = line.split(/\s+/)[0];
+      if (pid) {
+        try {
+          process.kill(parseInt(pid, 10), 'SIGTERM');
+        } catch {
+          /* already stopped */
+        }
       }
     }
-    if (orphans.length > 0) {
-      logger.info(
-        { count: orphans.length, names: orphans },
-        'Stopped orphaned containers',
-      );
+    if (lines.length > 0) {
+      logger.info({ count: lines.length }, 'Stopped orphaned bwrap processes');
     }
   } catch (err) {
-    logger.warn({ err }, 'Failed to clean up orphaned containers');
+    logger.warn({ err }, 'Failed to clean up orphaned bwrap processes');
   }
 }
